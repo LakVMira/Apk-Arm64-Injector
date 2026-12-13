@@ -1,0 +1,41 @@
+Build a desktop application on Windows (Python 3.11+ with PySide6 for the GUI) that inspects armeabi-v7a-only Android APKs, resolves matching verified arm64-v8a native libraries from a configured JSON index (never arbitrary web scraping), optionally edits binary AndroidManifest.xml (AXML) attributes when required, rebuilds the APK with uncompressed 16 KB-aligned .so entries, and re-signs it with APK Signature Scheme v2/v3.
+
+Project Requirements & Architecture
+
+1. Environment & Tooling Setup (Windows):
+	• Set up a Python virtual environment (.venv) and install PySide6, pyelftools, requests, androguard (or a dedicated binary AXML parser/writer), and pytest.
+	• Detect or guide installation of Java (JDK 17+) and Android SDK Build-Tools (zipalign.exe and apksigner.bat) on Windows, supporting custom paths via a settings config file and PATH / ANDROID_HOME / LOCALAPPDATA\Android\Sdk\build-tools.
+	• Include a PowerShell setup script (scripts/setup_windows.ps1) that creates .venv, installs dependencies, and verifies java, zipalign, and apksigner.
+2. APK & ELF Inspection Module (src/apk_inspector.py):
+	• Open a user-selected .apk as a ZIP archive without executing anything inside it.
+	• Read package metadata (package, versionName, versionCode, minSdkVersion, targetSdkVersion, extractNativeLibs, and split-related attributes) from binary AndroidManifest.xml.
+	• List all ABI directories under lib/ and parse every .so file using pyelftools:
+		• Verify EI_CLASS (ELFCLASS32 vs ELFCLASS64) and e_machine (EM_ARM = 40 vs EM_AARCH64 = 183).
+		• Extract DT_SONAME, DT_NEEDED, printable version strings, and dynamic exported symbols (.dynsym, highlighting JNI_OnLoad and Java_*).
+	• Classify each armeabi-v7a library into:
+		• known_resolvable (matches an entry in the configured library index),
+		• optional_or_stub (flagged by user/rules as removable), or
+		• proprietary_unresolvable (custom app code with no matching arm64-v8a artifact).
+	• Clearly warn the user whenever proprietary_unresolvable libraries exist instead of pretending a generic download can replace them.
+3. Verified Library Resolver (src/library_resolver.py):
+	• Load a configurable JSON index (config/library_index.json, supporting both local file and HTTPS URL) where each entry maps (soname, version_hint, required_exports) to:
+		• download_url (HTTPS only, e.g., pinned GitHub Releases or extracted official Maven AAR artifacts),
+		• sha256 (mandatory integrity check),
+		• archive_member (if extracting a .so from an .aar or .zip).
+	• Cache downloaded artifacts under a local cache directory, verify SHA-256 before use, parse the downloaded .so with pyelftools to confirm it is ELFCLASS64 + EM_AARCH64, and verify that every required Java_* / JNI_OnLoad symbol from the armeabi-v7a library is exported.
+	• Support importing user-supplied donor arm64-v8a .so files or split APKs (.apk / .apks / .xapk) with the exact same ELF64 and symbol verification.
+4. Manifest Patcher, APK Rebuilder & Signer (src/apk_rebuilder.py):
+	• Never corrupt binary AndroidManifest.xml with plain-text replacement; edit binary AXML safely only when requested (such as adjusting android:extractNativeLibs or clearing split-only flags when merging splits).
+	• Copy all original entries except old META-INF/*.SF, META-INF/*.RSA, META-INF/*.DSA, and META-INF/MANIFEST.MF signature files.
+	• Insert verified arm64-v8a .so files under lib/arm64-v8a/ stored uncompressed (ZIP_STORED).
+	• Run zipalign -P 16 -f -v 4 (falling back with a clear warning if an older build-tools version lacks -P 16).
+	• Generate or load a local debug/user keystore via keytool and sign with apksigner sign --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true, then verify with apksigner verify --verbose.
+	• Explain in the UI that re-signing changes the app certificate (preventing in-place updates over the original install and breaking signature-bound APIs).
+5. Windows Desktop GUI (src/main_window.py & src/app.py):
+	• Drag-and-drop / file-picker for the input .apk and optional donor .apks/.xapk/.so files.
+	• Table displaying every detected .so, its ELF class/machine, SONAME, exported JNI symbol count, classification badge, and resolution status.
+	• Background worker threads (QThread) for scanning, downloading, rebuilding, and signing so the UI stays responsive, plus a live log pane and output APK path selector.
+6. Deliverables & Verification:
+	• Organize cleanly under src/, config/ (including a sample library_index.json schema), scripts/setup_windows.ps1, tests/, requirements.txt, and README.md.
+	• Write unit tests with synthetic minimal ELF32 (EM_ARM) and ELF64 (EM_AARCH64) test fixtures covering classification, SHA-256 verification, symbol mismatch rejection, and ZIP repacking.
+	• Run pytest and fix any errors before finishing.
